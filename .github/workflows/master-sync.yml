@@ -1,0 +1,179 @@
+name: Smart Master Auto Sync (1GB Heavy + Links Backup)
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-everything:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout controller repository
+        uses: actions/checkout@v4
+
+      - name: Sync All Starred & Manual Repos + Save Links Backup
+        env:
+          TOKEN: ${{ secrets.MY_SYNC_TOKEN }}
+          USER: ${{ github.repository_owner }}
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@github.com"
+
+          API_URL="https://github.com"
+          WEB_URL="https://github.com"
+
+          # 1. MANUAL LIST (Yahan apne pasandida URLs jodein)
+          MANUAL_REPOS=(
+            "morluto/rea|my-rea"
+          )
+
+          # 2. HEAVY REPOS LIST (Jo mahine ki 1 aur 15 tarikh ko sync hongi)
+          HEAVY_REPOS=(
+            "example-user/very-large-repo"
+          )
+
+          # 1 GB Limit (1048576 KB = 1 GB)
+          HEAVY_SIZE_LIMIT_KB=1048576
+          TODAY_DAY=$(date +%-d)
+
+          # Anti-Ban: Ek baar me maximum 15 nayi repositories hi banayega
+          MAX_NEW_PER_RUN=15
+          NEW_CREATED_COUNT=0
+
+          ALL_TARGETS=()
+          for item in "${MANUAL_REPOS[@]}"; do
+            [ -n "$item" ] && ALL_TARGETS+=("$item")
+          done
+
+          # 3. MULTIPLE PAGES SE STARRED REPOS NIKALNA (100 per page)
+          echo "Fetching all pages of your starred repositories..."
+          PAGE=1
+          while true; do
+            RESPONSE=$(curl -s -H "Authorization: token ${TOKEN}" \
+              "${API_URL}/users/${USER}/starred?per_page=100&page=${PAGE}")
+            
+            COUNT=$(echo "$RESPONSE" | jq '. | length' 2>/dev/null || echo 0)
+            [ "$COUNT" -eq 0 ] || [ "$COUNT" == "null" ] && break
+
+            PARSED=$(echo "$RESPONSE" | jq -r '.[] | "\(.full_name)|\(.name)"')
+            while IFS= read -r line; do
+              [ -n "$line" ] && ALL_TARGETS+=("$line")
+            done <<< "$PARSED"
+
+            PAGE=$((PAGE + 1))
+            [ "$PAGE" -gt 15 ] && break
+          done
+
+          UNIQUE_TARGETS=($(printf "%s\n" "${ALL_TARGETS[@]}" | sort -u))
+
+          # Backup file taiyar karna
+          BACKUP_FILE="ALL_LINKS_BACKUP.md"
+          echo "# All Synced Repositories Backup List" > "$BACKUP_FILE"
+          echo "Last Updated: $(date -u '+%Y-%m-%d %H:%M UTC')" >> "$BACKUP_FILE"
+          echo "" >> "$BACKUP_FILE"
+          echo "| Original Repository | Your Public Backup Link | Size Status |" >> "$BACKUP_FILE"
+          echo "| :--- | :--- | :--- |" >> "$BACKUP_FILE"
+
+          # 4. CHECK AUR SYNC PROCESS
+          for item in "${UNIQUE_TARGETS[@]}"; do
+            UPSTREAM_REPO="${item%%|*}"
+            MY_REPO="${item##*|}"
+
+            if [ "$MY_REPO" == "${{ github.event.repository.name }}" ]; then
+              continue
+            fi
+
+            echo "========================================"
+            echo "Checking: $UPSTREAM_REPO  --->  $USER/$MY_REPO"
+
+            REPO_INFO=$(curl -s -H "Authorization: token ${TOKEN}" "${API_URL}/repos/${UPSTREAM_REPO}")
+            REPO_SIZE=$(echo "$REPO_INFO" | jq -r '.size // 0')
+            SIZE_MB=$((REPO_SIZE / 1024))
+
+            IS_HEAVY=false
+            SIZE_LABEL="Normal (${SIZE_MB} MB)"
+            if [ "$REPO_SIZE" -gt "$HEAVY_SIZE_LIMIT_KB" ]; then
+              IS_HEAVY=true
+              SIZE_LABEL="Heavy (>1GB: ${SIZE_MB} MB)"
+            fi
+            for h_repo in "${HEAVY_REPOS[@]}"; do
+              if [ "$UPSTREAM_REPO" == "$h_repo" ]; then
+                IS_HEAVY=true
+                SIZE_LABEL="Heavy (Manual List)"
+              fi
+            done
+
+            echo "| [${UPSTREAM_REPO}](${WEB_URL}/${UPSTREAM_REPO}) | [${WEB_URL}/${USER}/${MY_REPO}](${WEB_URL}/${USER}/${MY_REPO}) | ${SIZE_LABEL} |" >> "$BACKUP_FILE"
+
+            # Heavy Repo (1GB+) ko sirf 1 aur 15 tarikh ko sync karein
+            if [ "$IS_HEAVY" = true ]; then
+              if [ "$TODAY_DAY" -ne 1 ] && [ "$TODAY_DAY" -ne 15 ]; then
+                echo "Heavy Repo (${SIZE_MB} MB): Sirf 1 aur 15 tarikh ko sync hogi. Skip kiya."
+                continue
+              fi
+            fi
+
+            REPO_STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+              -H "Authorization: token ${TOKEN}" \
+              "${API_URL}/repos/${USER}/${MY_REPO}")
+
+            if [ "$REPO_STATUS" -eq 404 ]; then
+              if [ "$NEW_CREATED_COUNT" -ge "$MAX_NEW_PER_RUN" ]; then
+                echo "Anti-Ban Limit: Is run me 15 nayi repos ban chuki hain. Baaki agli baar banengi."
+                continue
+              fi
+
+              echo "Creating new PUBLIC repository '$MY_REPO'..."
+              curl -s -X POST -H "Authorization: token ${TOKEN}" \
+                -d "{\"name\":\"${MY_REPO}\", \"private\":false}" \
+                "${API_URL}/user/repos" > /dev/null
+              
+              NEW_CREATED_COUNT=$((NEW_CREATED_COUNT + 1))
+              sleep 3
+            fi
+
+            rm -rf temp_repo
+            git clone --depth=1 "https://x-access-token:${TOKEN}@github.com{USER}/${MY_REPO}.git" temp_repo 2>/dev/null || git init temp_repo
+            cd temp_repo
+
+            git remote remove origin 2>/dev/null || true
+            git remote add origin "https://x-access-token:${TOKEN}@github.com{USER}/${MY_REPO}.git"
+            git remote add upstream "${WEB_URL}/${UPSTREAM_REPO}.git"
+            
+            git fetch --depth=1 upstream || { echo "Fetch failed, skipping."; cd ..; continue; }
+
+            DEFAULT_BRANCH=$(git remote show upstream | grep 'HEAD branch' | cut -d' ' -f5)
+            [ -z "$DEFAULT_BRANCH" ] && DEFAULT_BRANCH="main"
+
+            if git ls-remote --heads origin "$DEFAULT_BRANCH" | grep -q "$DEFAULT_BRANCH"; then
+              git fetch --depth=1 origin "$DEFAULT_BRANCH"
+              git checkout -B "$DEFAULT_BRANCH" "origin/${DEFAULT_BRANCH}"
+              
+              OLD_COUNT=$(git ls-files | wc -l)
+              NEW_COUNT=$(git ls-tree -r --name-only "upstream/${DEFAULT_BRANCH}" | wc -l)
+
+              if [ "$OLD_COUNT" -gt 10 ] && [ "$NEW_COUNT" -lt $((OLD_COUNT * 70 / 100)) ]; then
+                echo "ALERT: 30% se zyada files delete hui hain! Sync rok diya gaya."
+                cd ..
+                continue
+              fi
+
+              git reset --hard "upstream/${DEFAULT_BRANCH}"
+            else
+              git checkout -B "$DEFAULT_BRANCH" "upstream/${DEFAULT_BRANCH}"
+            fi
+
+            git push -f origin "$DEFAULT_BRANCH"
+            echo "Safaltapoorvak Sync hua: $MY_REPO"
+            cd ..
+          done
+
+          # 5. ALL_LINKS_BACKUP.md KO SAVE KAREIN
+          rm -rf temp_repo
+          git add "$BACKUP_FILE"
+          git commit -m "Update all synced repositories links list" || echo "No changes in links list"
+          git push origin HEAD
