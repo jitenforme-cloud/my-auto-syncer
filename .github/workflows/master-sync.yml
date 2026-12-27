@@ -17,15 +17,23 @@ jobs:
 
       - name: Sync All Starred & Manual Repos + Save Links Backup
         env:
-          TOKEN: ${{ secrets.MY_SYNC_TOKEN }}
+          RAW_TOKEN: ${{ secrets.MY_SYNC_TOKEN }}
           USER: ${{ github.repository_owner }}
         run: |
+          TOKEN=$(echo -n "$RAW_TOKEN" | tr -d '[:space:]')
+
+          if [ -z "$TOKEN" ]; then
+            echo "ERROR: MY_SYNC_TOKEN khali hai! Settings -> Secrets me token check karein."
+            exit 1
+          fi
+
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@github.com"
+          git config --global http.postBuffer 524288000
 
-          GH_HOST="github.com"
-          API_URL="https://api.${GH_HOST}"
-          WEB_URL="https://${GH_HOST}"
+          GH_DOMAIN="github.com"
+          API_URL="https://api.${GH_DOMAIN}"
+          WEB_URL="https://${GH_DOMAIN}"
 
           # 1. MANUAL LIST (Yahan apne pasandida URLs jodein)
           MANUAL_REPOS=(
@@ -54,12 +62,12 @@ jobs:
           echo "Fetching all pages of your starred repositories..."
           PAGE=1
           while true; do
-            RESPONSE=$(curl -s -H "Authorization: token ${TOKEN}" \
+            RESPONSE=$(curl -s -H "Authorization: Bearer ${TOKEN}" \
               "${API_URL}/users/${USER}/starred?per_page=100&page=${PAGE}")
             
             RESP_TYPE=$(echo "$RESPONSE" | jq -r 'type' 2>/dev/null || echo "error")
             if [ "$RESP_TYPE" != "array" ]; then
-              echo "Starred API message: $RESPONSE"
+              echo "Starred API info: $RESPONSE"
               break
             fi
 
@@ -97,7 +105,7 @@ jobs:
             echo "========================================"
             echo "Checking: $UPSTREAM_REPO  --->  $USER/$MY_REPO"
 
-            REPO_INFO=$(curl -s -H "Authorization: token ${TOKEN}" "${API_URL}/repos/${UPSTREAM_REPO}")
+            REPO_INFO=$(curl -s -H "Authorization: Bearer ${TOKEN}" "${API_URL}/repos/${UPSTREAM_REPO}")
             REPO_SIZE=$(echo "$REPO_INFO" | jq -r '.size // 0')
             SIZE_MB=$((REPO_SIZE / 1024))
 
@@ -125,7 +133,7 @@ jobs:
             fi
 
             REPO_STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
-              -H "Authorization: token ${TOKEN}" \
+              -H "Authorization: Bearer ${TOKEN}" \
               "${API_URL}/repos/${USER}/${MY_REPO}")
 
             if [ "$REPO_STATUS" -eq 404 ]; then
@@ -135,7 +143,7 @@ jobs:
               fi
 
               echo "Creating new PUBLIC repository '$MY_REPO'..."
-              curl -s -X POST -H "Authorization: token ${TOKEN}" \
+              curl -s -X POST -H "Authorization: Bearer ${TOKEN}" \
                 -d "{\"name\":\"${MY_REPO}\", \"private\":false}" \
                 "${API_URL}/user/repos" > /dev/null
               
@@ -143,25 +151,30 @@ jobs:
               sleep 3
             fi
 
-            ORIGIN_URL="https://x-access-token:${TOKEN}@${GH_HOST}/${USER}/${MY_REPO}.git"
+            AUTH_HEADER=$(echo -n "x-access-token:${TOKEN}" | base64 | tr -d '\n')
+            ORIGIN_URL="${WEB_URL}/${USER}/${MY_REPO}.git"
             UPSTREAM_URL="${WEB_URL}/${UPSTREAM_REPO}.git"
 
             rm -rf temp_repo
-            git clone --depth=1 "$ORIGIN_URL" temp_repo 2>/dev/null || git init temp_repo
+            mkdir temp_repo
             cd temp_repo
-
-            git remote remove origin 2>/dev/null || true
+            git init -q
             git remote add origin "$ORIGIN_URL"
             git remote add upstream "$UPSTREAM_URL"
-            
-            git fetch --depth=1 upstream || { echo "Fetch failed, skipping."; cd ..; continue; }
 
-            DEFAULT_BRANCH=$(git remote show upstream | grep 'HEAD branch' | cut -d' ' -f5)
+            # Poora saaf fetch (bina --depth=1 ke) taki push me object error na aaye
+            if ! git fetch upstream -q 2>/dev/null; then
+              echo "Upstream fetch failed for $UPSTREAM_REPO, skipping..."
+              cd ..
+              continue
+            fi
+
+            DEFAULT_BRANCH=$(git remote show upstream 2>/dev/null | grep 'HEAD branch' | cut -d' ' -f5)
             [ -z "$DEFAULT_BRANCH" ] && DEFAULT_BRANCH="main"
 
-            if git ls-remote --heads origin "$DEFAULT_BRANCH" | grep -q "$DEFAULT_BRANCH"; then
-              git fetch --depth=1 origin "$DEFAULT_BRANCH"
-              git checkout -B "$DEFAULT_BRANCH" "origin/${DEFAULT_BRANCH}"
+            if git -c http.extraHeader="AUTHORIZATION: basic ${AUTH_HEADER}" ls-remote --heads origin "$DEFAULT_BRANCH" | grep -q "$DEFAULT_BRANCH"; then
+              git -c http.extraHeader="AUTHORIZATION: basic ${AUTH_HEADER}" fetch origin "$DEFAULT_BRANCH" -q
+              git checkout -B "$DEFAULT_BRANCH" "origin/${DEFAULT_BRANCH}" -q
               
               OLD_COUNT=$(git ls-files | wc -l)
               NEW_COUNT=$(git ls-tree -r --name-only "upstream/${DEFAULT_BRANCH}" | wc -l)
@@ -172,13 +185,17 @@ jobs:
                 continue
               fi
 
-              git reset --hard "upstream/${DEFAULT_BRANCH}"
+              git reset --hard "upstream/${DEFAULT_BRANCH}" -q
             else
-              git checkout -B "$DEFAULT_BRANCH" "upstream/${DEFAULT_BRANCH}"
+              git checkout -B "$DEFAULT_BRANCH" "upstream/${DEFAULT_BRANCH}" -q
             fi
 
-            git push -f origin "$DEFAULT_BRANCH"
-            echo "Safaltapoorvak Sync hua: $MY_REPO"
+            if git -c http.extraHeader="AUTHORIZATION: basic ${AUTH_HEADER}" push -f origin "$DEFAULT_BRANCH" -q; then
+              echo "SUCCESS: Sync hua -> $MY_REPO"
+            else
+              echo "WARNING: Push fail hua ($MY_REPO), agli repo par badh rahe hain..."
+            fi
+
             cd ..
           done
 
