@@ -23,8 +23,9 @@ jobs:
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@github.com"
 
-          API_URL="https://github.com"
-          WEB_URL="https://github.com"
+          GH_HOST="github.com"
+          API_URL="https://api.${GH_HOST}"
+          WEB_URL="https://${GH_HOST}"
 
           # 1. MANUAL LIST (Yahan apne pasandida URLs jodein)
           MANUAL_REPOS=(
@@ -56,8 +57,14 @@ jobs:
             RESPONSE=$(curl -s -H "Authorization: token ${TOKEN}" \
               "${API_URL}/users/${USER}/starred?per_page=100&page=${PAGE}")
             
-            COUNT=$(echo "$RESPONSE" | jq '. | length' 2>/dev/null || echo 0)
-            [ "$COUNT" -eq 0 ] || [ "$COUNT" == "null" ] && break
+            RESP_TYPE=$(echo "$RESPONSE" | jq -r 'type' 2>/dev/null || echo "error")
+            if [ "$RESP_TYPE" != "array" ]; then
+              echo "Starred API message: $RESPONSE"
+              break
+            fi
+
+            COUNT=$(echo "$RESPONSE" | jq '. | length')
+            [ "$COUNT" -eq 0 ] && break
 
             PARSED=$(echo "$RESPONSE" | jq -r '.[] | "\(.full_name)|\(.name)"')
             while IFS= read -r line; do
@@ -136,13 +143,16 @@ jobs:
               sleep 3
             fi
 
+            ORIGIN_URL="https://x-access-token:${TOKEN}@${GH_HOST}/${USER}/${MY_REPO}.git"
+            UPSTREAM_URL="${WEB_URL}/${UPSTREAM_REPO}.git"
+
             rm -rf temp_repo
-            git clone --depth=1 "https://x-access-token:${TOKEN}@github.com{USER}/${MY_REPO}.git" temp_repo 2>/dev/null || git init temp_repo
+            git clone --depth=1 "$ORIGIN_URL" temp_repo 2>/dev/null || git init temp_repo
             cd temp_repo
 
             git remote remove origin 2>/dev/null || true
-            git remote add origin "https://x-access-token:${TOKEN}@github.com{USER}/${MY_REPO}.git"
-            git remote add upstream "${WEB_URL}/${UPSTREAM_REPO}.git"
+            git remote add origin "$ORIGIN_URL"
+            git remote add upstream "$UPSTREAM_URL"
             
             git fetch --depth=1 upstream || { echo "Fetch failed, skipping."; cd ..; continue; }
 
