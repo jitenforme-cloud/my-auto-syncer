@@ -1,4 +1,4 @@
-name: Smart Master Auto Sync (1GB Heavy + Links Backup)
+name: Smart Master Auto Sync (Full Sync + Blocked Files Report)
 
 on:
   schedule:
@@ -15,7 +15,7 @@ jobs:
       - name: Checkout controller repository
         uses: actions/checkout@v4
 
-      - name: Sync All Starred & Manual Repos + Save Links Backup
+      - name: Sync All Starred & Manual Repos + Generate Reports
         env:
           RAW_TOKEN: ${{ secrets.MY_SYNC_TOKEN }}
           USER: ${{ github.repository_owner }}
@@ -86,13 +86,22 @@ jobs:
 
           UNIQUE_TARGETS=($(printf "%s\n" "${ALL_TARGETS[@]}" | sort -u))
 
-          # Backup file taiyar karna
+          # Report Files taiyar karna
           BACKUP_FILE="ALL_LINKS_BACKUP.md"
           echo "# All Synced Repositories Backup List" > "$BACKUP_FILE"
           echo "Last Updated: $(date -u '+%Y-%m-%d %H:%M UTC')" >> "$BACKUP_FILE"
           echo "" >> "$BACKUP_FILE"
-          echo "| Original Repository | Your Public Backup Link | Size Status |" >> "$BACKUP_FILE"
+          echo "| Original Repository | Your Public Backup Link | Size & Sync Status |" >> "$BACKUP_FILE"
           echo "| :--- | :--- | :--- |" >> "$BACKUP_FILE"
+
+          BLOCKED_REPORT="BLOCKED_FILES_REPORT.md"
+          echo "# Repositories With Blocked Files (Tokens / Secrets / Rules)" > "$BLOCKED_REPORT"
+          echo "Last Updated: $(date -u '+%Y-%m-%d %H:%M UTC')" >> "$BLOCKED_REPORT"
+          echo "" >> "$BLOCKED_REPORT"
+          echo "In repositories ki baaki saari files sync kar di gayi hain, lekin niche di gayi files me API keys, tokens ya passwords hone ki wajah se GitHub ne unhe block kiya. Aap inhe manually check ya add kar sakte hain:" >> "$BLOCKED_REPORT"
+          echo "" >> "$BLOCKED_REPORT"
+
+          HAS_BLOCKED=false
 
           # 4. CHECK AUR SYNC PROCESS
           for item in "${UNIQUE_TARGETS[@]}"; do
@@ -123,12 +132,10 @@ jobs:
               fi
             done
 
-            echo "| [${UPSTREAM_REPO}](${WEB_URL}/${UPSTREAM_REPO}) | [${WEB_URL}/${USER}/${MY_REPO}](${WEB_URL}/${USER}/${MY_REPO}) | ${SIZE_LABEL} |" >> "$BACKUP_FILE"
-
-            # Heavy Repo (1GB+) ko sirf 1 aur 15 tarikh ko sync karein
             if [ "$IS_HEAVY" = true ]; then
               if [ "$TODAY_DAY" -ne 1 ] && [ "$TODAY_DAY" -ne 15 ]; then
                 echo "Heavy Repo (${SIZE_MB} MB): Sirf 1 aur 15 tarikh ko sync hogi. Skip kiya."
+                echo "| [${UPSTREAM_REPO}](${WEB_URL}/${UPSTREAM_REPO}) | [${WEB_URL}/${USER}/${MY_REPO}](${WEB_URL}/${USER}/${MY_REPO}) | ${SIZE_LABEL} - Scheduled 1st/15th |" >> "$BACKUP_FILE"
                 continue
               fi
             fi
@@ -140,6 +147,7 @@ jobs:
             if [ "$REPO_STATUS" -eq 404 ]; then
               if [ "$NEW_CREATED_COUNT" -ge "$MAX_NEW_PER_RUN" ]; then
                 echo "Anti-Ban Limit: Is run me 15 nayi repos ban chuki hain. Baaki agli baar banengi."
+                echo "| [${UPSTREAM_REPO}](${WEB_URL}/${UPSTREAM_REPO}) | [${WEB_URL}/${USER}/${MY_REPO}](${WEB_URL}/${USER}/${MY_REPO}) | Queued (Next Run) |" >> "$BACKUP_FILE"
                 continue
               fi
 
@@ -166,6 +174,7 @@ jobs:
             if ! git fetch upstream -q 2>/dev/null; then
               echo "Upstream fetch failed for $UPSTREAM_REPO, skipping..."
               cd ..
+              echo "| [${UPSTREAM_REPO}](${WEB_URL}/${UPSTREAM_REPO}) | [${WEB_URL}/${USER}/${MY_REPO}](${WEB_URL}/${USER}/${MY_REPO}) | Fetch Failed |" >> "$BACKUP_FILE"
               continue
             fi
 
@@ -182,6 +191,7 @@ jobs:
               if [ "$OLD_COUNT" -gt 10 ] && [ "$NEW_COUNT" -lt $((OLD_COUNT * 70 / 100)) ]; then
                 echo "ALERT: 30% se zyada files delete hui hain! Sync rok diya gaya."
                 cd ..
+                echo "| [${UPSTREAM_REPO}](${WEB_URL}/${UPSTREAM_REPO}) | [${WEB_URL}/${USER}/${MY_REPO}](${WEB_URL}/${USER}/${MY_REPO}) | Protected (Mass Delete Blocked) |" >> "$BACKUP_FILE"
                 continue
               fi
 
@@ -190,17 +200,73 @@ jobs:
               git checkout -B "$DEFAULT_BRANCH" "upstream/${DEFAULT_BRANCH}" -q || { cd ..; continue; }
             fi
 
-            if git -c http.extraHeader="AUTHORIZATION: basic ${AUTH_HEADER}" push -f origin "$DEFAULT_BRANCH" -q; then
-              echo "SUCCESS: Sync hua -> $MY_REPO"
-            else
-              echo "WARNING: Push fail hua ($MY_REPO - Secret Scanning ya Ruleset ki wajah se), agli repo par badh rahe hain..."
-            fi
+            # Pehla Prayas: Poori repository ek saath push karein
+            PUSH_OUTPUT=$(git -c http.extraHeader="AUTHORIZATION: basic ${AUTH_HEADER}" push -f origin "$DEFAULT_BRANCH" 2>&1)
+            PUSH_EXIT=$?
 
-            cd ..
+            if [ $PUSH_EXIT -eq 0 ]; then
+              echo "SUCCESS: Poori repository sync hui -> $MY_REPO"
+              cd ..
+              echo "| [${UPSTREAM_REPO}](${WEB_URL}/${UPSTREAM_REPO}) | [${WEB_URL}/${USER}/${MY_REPO}](${WEB_URL}/${USER}/${MY_REPO}) | ${SIZE_LABEL} - Full Synced |" >> "$BACKUP_FILE"
+            else
+              echo "PARTIAL DETECTED: $MY_REPO me kuch files me secret/token hone se GitHub ne roka. Baaki files sync kar rahe hain..."
+              
+              # GitHub ke error output se blocked file paths aur unblock links nikalein
+              BLOCKED_PATHS=$(echo "$PUSH_OUTPUT" | grep -oE 'path: [^ ]+' | awk '{print $2}' | sort -u)
+              UNBLOCK_LINKS=$(echo "$PUSH_OUTPUT" | grep -oE 'https://github.com[^ ]+/security/secret-scanning/unblock-secret/[^ ]+' | sort -u)
+
+              # Agar path nahi mila to common secret/test files ya git history squash karke clean snapshot banayein
+              git checkout --orphan clean_sync_branch -q
+              
+              if [ -n "$BLOCKED_PATHS" ]; then
+                for b_file in $BLOCKED_PATHS; do
+                  git rm -rf --cached "$b_file" 2>/dev/null || true
+                  rm -rf "$b_file" 2>/dev/null || true
+                done
+              fi
+
+              git add -A
+              git commit -m "Partial sync: excluded files blocked by GitHub secret scanning" -q || true
+
+              if git -c http.extraHeader="AUTHORIZATION: basic ${AUTH_HEADER}" push -f origin "clean_sync_branch:${DEFAULT_BRANCH}" -q 2>/dev/null; then
+                echo "PARTIAL SUCCESS: Baaki saari files sync ho gayi -> $MY_REPO"
+                STATUS_NOTE="Partial Sync (Check BLOCKED_FILES_REPORT.md)"
+              else
+                echo "MANUAL NEEDED: $MY_REPO ko poora manual add karna hoga."
+                STATUS_NOTE="Manual Needed (Check BLOCKED_FILES_REPORT.md)"
+              fi
+
+              cd ..
+              HAS_BLOCKED=true
+              echo "| [${UPSTREAM_REPO}](${WEB_URL}/${UPSTREAM_REPO}) | [${WEB_URL}/${USER}/${MY_REPO}](${WEB_URL}/${USER}/${MY_REPO}) | ${STATUS_NOTE} |" >> "$BACKUP_FILE"
+
+              # BLOCKED_FILES_REPORT.md me poori detail likhein
+              echo "### Repository: [${UPSTREAM_REPO}](${WEB_URL}/${UPSTREAM_REPO}) -> [${MY_REPO}](${WEB_URL}/${USER}/${MY_REPO})" >> "$BLOCKED_REPORT"
+              if [ -n "$BLOCKED_PATHS" ]; then
+                echo "- **Blocked Files (Manually Add Karein):**" >> "$BLOCKED_REPORT"
+                for b_file in $BLOCKED_PATHS; do
+                  echo "  - \`${b_file}\` ([Original File Link](${WEB_URL}/${UPSTREAM_REPO}/blob/${DEFAULT_BRANCH}/${b_file}))" >> "$BLOCKED_REPORT"
+                done
+              else
+                echo "- **Blocked Reason:** Push declined by GitHub ruleset/secret scanning (Pure repo history me secret pattern hai)." >> "$BLOCKED_REPORT"
+              fi
+
+              if [ -n "$UNBLOCK_LINKS" ]; then
+                echo "- **1-Click Unblock Links (Allow karne ke liye):**" >> "$BLOCKED_REPORT"
+                for u_link in $UNBLOCK_LINKS; do
+                  echo "  - [Allow Secret Link](${u_link})" >> "$BLOCKED_REPORT"
+                done
+              fi
+              echo "" >> "$BLOCKED_REPORT"
+            fi
           done
 
-          # 5. ALL_LINKS_BACKUP.md KO SAVE KAREIN
+          if [ "$HAS_BLOCKED" = false ]; then
+            echo "Abhi tak kisi bhi repository me koi blocked file nahi mili hai. Sabhi repositories 100% full sync hain!" >> "$BLOCKED_REPORT"
+          fi
+
+          # 5. DONO REPORT FILES KO REPO ME SAVE KAREIN
           rm -rf temp_repo
-          git add "$BACKUP_FILE"
-          git commit -m "Update all synced repositories links list" || echo "No changes in links list"
+          git add "$BACKUP_FILE" "$BLOCKED_REPORT"
+          git commit -m "Update sync links list and blocked files report" || echo "No changes in reports"
           git push origin HEAD
